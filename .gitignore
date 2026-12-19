@@ -1,0 +1,11 @@
+# Personal financial data and context: never commit
+exports/
+my-situation.md
+names.md
+.env
+.actualrc*
+actual.config.*
+
+__pycache__/
+*.pyc
+.DS_Store
