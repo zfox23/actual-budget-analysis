@@ -22,6 +22,7 @@ Everything lands in  exports/<YYYY-MM-DD_HH-MM-SS>/ next to this script:
 Usage
   ./actual-health.py                         # full history, analysis ends today
   ./actual-health.py --start 2021-01-01 --end 2026-11-30
+  ./actual-health.py --list-accounts         # account names, for names.md
   ./actual-health.py --no-send               # build summary + prompt only
   ./actual-health.py --reuse exports/2026-12-19_15-30-00   # re-ask the model
                                              # (after editing the prompt or
@@ -40,6 +41,7 @@ Credentials (never taken as arguments; prompted with hidden input if unset)
 LLM settings
   LLM_URL        llama-server base URL, default http://localhost:8080/v1
   LLM_MODEL      default qwen4 (llama-server serves whatever it loaded)
+  LLM_REASONING  off (or none), low, high, xhigh; default high (--reasoning)
   LLM_API_KEY    only if llama-server was started with --api-key
   LLM_CA_BUNDLE  path to a CA cert if your proxy uses a private CA
 
@@ -242,7 +244,8 @@ def parse_md_table_section(text, heading_word):
         elif in_section and table_lines and not s:
             break
     for i, s in enumerate(table_lines):
-        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = [c.strip().replace("\\|", "|")
+                 for c in re.split(r"(?<!\\)\|", s.strip("|"))]
         if i == 0 or all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
             continue
         if any(cells):
@@ -356,6 +359,49 @@ class ActualCLI:
         except json.JSONDecodeError:
             die(f"`actual {' '.join(args[:2])}` returned non-JSON output:\n"
                 f"{p.stdout[:500]}")
+
+
+def with_actual(fn):
+    """Prompt for any missing credentials, then call fn(env) with the CLI's
+    data dir pointed at a private temp folder that's deleted afterwards."""
+    env = dict(os.environ)
+    gather_credentials(env)
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    tmp = tempfile.mkdtemp(prefix="actual-cli-",
+                           dir=runtime if runtime and os.path.isdir(runtime) else None)
+    env["ACTUAL_DATA_DIR"] = tmp
+    env["ACTUAL_CACHE_TTL"] = "3600"
+    try:
+        return fn(env)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        env.pop("ACTUAL_PASSWORD", None)
+        env.pop("ACTUAL_ENCRYPTION_PASSWORD", None)
+
+
+def list_accounts(env):
+    """Print the CLI's account table, then the same accounts as rows ready to
+    paste into the Accounts table in names.md."""
+    cli = find_cli()
+    p = subprocess.run(cli + ["accounts", "list", "--include-closed",
+                              "--format", "table"], env=env)
+    if p.returncode != 0:
+        die("`actual accounts list` failed (see the error above).")
+    accounts = ActualCLI(cli, env).json("accounts", "list", "--include-closed")
+
+    # Open accounts first (on-budget, then off-budget), closed ones last.
+    accounts.sort(key=lambda a: (bool(a.get("closed")), bool(a.get("offbudget")),
+                                 a["name"].lower()))
+    print("\nFor names.md (fill in Role, plus Credit limit / APR for cards and "
+          "loans).\nOff-budget accounts need roles too. Closed accounts only "
+          "need one if they\nhad activity in the period you're analyzing; "
+          "delete the rest.\n")
+    print("| Account | Role | Credit limit ($) | APR (%) | Note |")
+    print("|---|---|---|---|---|")
+    for a in accounts:
+        name = a["name"].replace("|", "\\|")
+        note = " closed " if a.get("closed") else " "
+        print(f"| {name} | | | |{note}|")
 
 
 def export_from_actual(env):
@@ -1081,9 +1127,23 @@ def build_messages(prompt_dir, situation, names_text, summary, as_of):
             {"role": "user", "content": user}]
 
 
-def call_llm(url, model, messages, max_tokens, temperature, timeout):
+REASONING_LEVELS = ["off", "low", "high", "xhigh"]
+
+
+def reasoning_kwargs(level):
+    """Chat-template kwargs for a Qwen4 reasoning level. llama-server ignores a
+    top-level reasoning_effort for this template, so it goes in
+    chat_template_kwargs. "off" is sent as enable_thinking=false because
+    reasoning_effort="off" currently makes llama-server return HTTP 500."""
+    if level == "off":
+        return {"enable_thinking": False}
+    return {"reasoning_effort": level}
+
+
+def call_llm(url, model, messages, max_tokens, temperature, timeout, reasoning):
     body = {"model": model, "messages": messages, "stream": True,
-            "max_tokens": max_tokens}
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": reasoning_kwargs(reasoning)}
     if temperature is not None:
         body["temperature"] = temperature
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
@@ -1175,13 +1235,21 @@ def main():
                     "(default 500)")
     ap.add_argument("--no-send", action="store_true",
                     help="build summary.md and prompt.md but don't call the LLM")
+    ap.add_argument("--list-accounts", action="store_true",
+                    help="print every account name (open and closed) for "
+                    "filling in names.md, then exit")
     ap.add_argument("--reuse", metavar="EXPORT_DIR",
                     help="skip the Actual export; re-send an earlier summary.md "
                     "with the current prompt and context files")
     ap.add_argument("--llm-url", default=os.environ.get("LLM_URL", DEFAULT_LLM_URL))
     ap.add_argument("--model", default=os.environ.get("LLM_MODEL", "qwen4"))
-    ap.add_argument("--max-tokens", type=int, default=32768,
-                    help="cap on generated tokens incl. reasoning (default 32768)")
+    ap.add_argument("--max-tokens", type=int, default=262144,
+                    help="cap on generated tokens incl. reasoning (default 262144)")
+    ap.add_argument("--reasoning", type=lambda v: "off" if v == "none" else v,
+                    choices=REASONING_LEVELS,
+                    default=os.environ.get("LLM_REASONING", "high"),
+                    help="model reasoning effort: off (or none), low, high, "
+                    "xhigh (default high)")
     ap.add_argument("--temperature", type=float, default=None,
                     help="default: whatever llama-server was started with")
     ap.add_argument("--timeout", type=int, default=900,
@@ -1194,6 +1262,10 @@ def main():
     args = ap.parse_args()
 
     os.umask(0o077)  # everything written is private to you
+
+    if args.list_accounts:
+        with_actual(list_accounts)
+        return
 
     for flag in ("start", "end"):
         v = getattr(args, flag)
@@ -1211,19 +1283,7 @@ def main():
         as_of = m.group(1) if m else "unknown"
         info(f"Reusing {out_dir / 'summary.md'}")
     else:
-        env = dict(os.environ)
-        gather_credentials(env)
-        runtime = os.environ.get("XDG_RUNTIME_DIR")
-        tmp = tempfile.mkdtemp(prefix="actual-cli-",
-                               dir=runtime if runtime and os.path.isdir(runtime) else None)
-        env["ACTUAL_DATA_DIR"] = tmp
-        env["ACTUAL_CACHE_TTL"] = "3600"
-        try:
-            accounts, categories, txns = export_from_actual(env)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-            env.pop("ACTUAL_PASSWORD", None)
-            env.pop("ACTUAL_ENCRYPTION_PASSWORD", None)
+        accounts, categories, txns = with_actual(export_from_actual)
 
         end = parse_date(args.end) if args.end else date.today()
         start = parse_date(args.start) if args.start else None
@@ -1251,11 +1311,12 @@ def main():
         info("--no-send given; not calling the model.")
         return
 
-    info(f"Sending to {args.llm_url} (model '{args.model}')...")
+    info(f"Sending to {args.llm_url} (model '{args.model}', "
+         f"reasoning {args.reasoning})...")
     try:
         report, reasoning, meta = call_llm(args.llm_url, args.model, messages,
                                            args.max_tokens, args.temperature,
-                                           args.timeout)
+                                           args.timeout, args.reasoning)
     except (RuntimeError, urllib.error.URLError, OSError) as e:
         die(f"LLM request failed: {e}\nThe prompt is saved in {out_dir}; retry "
             f"with --reuse {out_dir}")
@@ -1264,7 +1325,7 @@ def main():
     report_path = out_dir / "report.md"
     if report_path.exists():  # --reuse: keep earlier reports
         report_path = out_dir / f"report_{stamp}.md"
-    header = (f"<!-- model: {args.model} | as of {as_of} | generated {stamp} "
+    header = (f"<!-- model: {args.model} | reasoning: {args.reasoning} | as of {as_of} | generated {stamp} "
               f"| finish: {meta['finish_reason']} -->\n\n")
     report_path.write_text(header + report, encoding="utf-8")
     if reasoning:
@@ -1272,7 +1333,8 @@ def main():
                                + ".md")).write_text(reasoning, encoding="utf-8")
     (out_dir / "run.json").write_text(json.dumps(
         {"model": args.model, "llm_url": args.llm_url, "as_of": as_of,
-         "max_tokens": args.max_tokens, "temperature": args.temperature,
+         "reasoning": args.reasoning, "max_tokens": args.max_tokens,
+         "temperature": args.temperature,
          **meta}, indent=2), encoding="utf-8")
 
     if meta["finish_reason"] == "length":

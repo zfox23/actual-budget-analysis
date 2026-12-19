@@ -18,7 +18,8 @@ Names that appear in payees, categories or notes, so spending is read correctly.
 
 ## Accounts
 Account names must match Actual exactly (case doesn't matter). Run
-`actual accounts list --include-closed --format table` to see them.
+`./actual-health.py --list-accounts` to see them; it prompts for your server
+and encryption passwords. See "Finding your account names" in README.md.
 
 Roles: checking, savings, cash, credit card, loan, mortgage, brokerage,
 retirement, education, hsa, property, other. Common aliases also work:
